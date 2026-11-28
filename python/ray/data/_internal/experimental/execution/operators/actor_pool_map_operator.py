@@ -915,6 +915,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override
+    def clear_internal_input_queue(self) -> None:
+        # The bundler returns only full bundles. Flush its pending ones so the
+        # base clear releases their blocks too.
+        self._block_ref_bundler.finalize()
+        super().clear_internal_input_queue()
+
+    @override
     def clear_internal_output_queue(self) -> None:
         # Withheld outputs are dropped with the queue; stop charging them.
         for bundle in self._iter_reconstruction_outputs():
