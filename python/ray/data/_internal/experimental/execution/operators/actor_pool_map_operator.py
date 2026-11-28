@@ -344,6 +344,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._first_bundle_queued: bool = False
         # Dispatch order: bundles holding a draining upstream actor's outputs
         # first (see ``_drain_priority``). Replaces the base FIFO queue.
+        # TODO(Justin): preserve_order not supported in actor-only backend yet.
+        # Later, we'll need to switch the queues to preserve the order.
         self._bundle_queue = PriorityBundleQueue(priority_fn=self._drain_priority)
         # Drain priority of each draining upstream actor, and the upstream
         # pools' draining generations it was built from. See
