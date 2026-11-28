@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Dict, Iterable, List, Optional, Tuple, Union
+from enum import Enum, IntEnum
+from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple, Union
 
 from ray.core.generated import gcs_pb2
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
@@ -159,6 +159,33 @@ class _PendingActorInfo:
     created_at: float = field(default_factory=time.time)
 
 
+class DrainTier(IntEnum):
+    """How urgently a draining actor's outputs must be consumed. Ordered:
+    a smaller tier is consumed first."""
+
+    # The node goes away at a deadline (e.g. spot preemption): outputs still
+    # there then are lost and must be reconstructed.
+    DEADLINE = 0
+    # A drain with no deadline (a resize, a completed operator's release): a
+    # slow drain only holds resources longer.
+    NO_DEADLINE = 1
+    NOT_DRAINING = 2
+
+
+class DrainPriority(NamedTuple):
+    """How soon a draining actor's outputs should be consumed; smaller is
+    sooner. Downstream operators dispatch the input bundles holding these
+    outputs in this order, so the actor is released sooner."""
+
+    tier: DrainTier
+    # When the actor's node goes away (seconds since the epoch), or inf.
+    # Earliest deadline first within ``DrainTier.DEADLINE``.
+    deadline_s: float = float("inf")
+
+
+NOT_DRAINING = DrainPriority(tier=DrainTier.NOT_DRAINING)
+
+
 @dataclass
 class _DrainingActorInfo:
     """Bookkeeping for one draining actor."""
@@ -167,12 +194,21 @@ class _DrainingActorInfo:
     since: float
     # Why the drain started (see DrainReason).
     reason: DrainReason
+    # When the actor's node goes away (seconds since the epoch), or None if
+    # no deadline is known.
+    deadline_s: Optional[float] = None
     # Whether a later upscale may reclaim the actor. Starts from the reason;
     # the node-draining hook clears it once the actor's node is going away.
     reclaimable: bool = field(init=False)
 
     def __post_init__(self):
         self.reclaimable = self.reason.reclaimable
+
+    @property
+    def priority(self) -> DrainPriority:
+        if self.deadline_s is None:
+            return DrainPriority(tier=DrainTier.NO_DEADLINE)
+        return DrainPriority(tier=DrainTier.DEADLINE, deadline_s=self.deadline_s)
 
 
 class HeadroomReason(str, Enum):

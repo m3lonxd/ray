@@ -34,6 +34,9 @@ from ray.data._internal.execution.operators.map_transformer import (
     MapTransformer,
 )
 from ray.data._internal.execution.resource_bank import LiveObjStore, ResourceBankBase
+from ray.data._internal.experimental.execution.bundle_queue import (
+    PriorityBundleQueue,
+)
 from ray.data._internal.experimental.execution.operators import (
     actor_pool as pool_mod,
     actor_pool_map_operator as op_mod,
@@ -47,7 +50,10 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     _ACTOR_STATE_ALIVE,
     _ACTOR_STATE_DEAD,
+    NOT_DRAINING,
+    DrainPriority,
     DrainReason,
+    DrainTier,
     HeadroomFunding,
     HeadroomReason,
     ScaleDownRequest,
@@ -2306,6 +2312,112 @@ def test_is_output_backpressured_counts_draining_actors(
     op._data_tasks = {0: object(), 1: object()}
     op.output_backpressured_fraction = lambda: (2, 2)
     assert op.is_output_backpressured() is expected
+
+
+_NO_DEADLINE = DrainPriority(tier=DrainTier.NO_DEADLINE)
+
+
+def _deadline(deadline_s: float) -> DrainPriority:
+    return DrainPriority(tier=DrainTier.DEADLINE, deadline_s=deadline_s)
+
+
+class _ProducerBank:
+    """Structural ResourceBank fake: which upstream actor produced each block."""
+
+    def __init__(self):
+        self.producers: Dict[ObjectRef, Optional[str]] = {}
+
+    def producer_actor_id(self, *, ref: ObjectRef) -> Optional[str]:
+        return self.producers.get(ref)
+
+
+def _bundle_from(bank: _ProducerBank, *producers: Optional[str]) -> RefBundle:
+    """A bundle with one block per producer, registered in ``bank``. Block refs
+    are artificial (no ``ray.put``)."""
+    blocks = []
+    for producer in producers:
+        ref = cast("ObjectRef[Block]", ray.ObjectRef.from_random())
+        bank.producers[ref] = producer
+        blocks.append(
+            BlockEntry(ref, BlockMetadata(num_rows=1, size_bytes=8, exec_stats=None))
+        )
+    return RefBundle(blocks=tuple(blocks), owns_blocks=False, schema=None)
+
+
+def _consumer_of(
+    upstream_drain: Dict[str, DrainPriority],
+) -> Tuple[Any, Any, _ProducerBank]:
+    """A consumer operator reading from one upstream actor-pool operator whose
+    draining actors have ``upstream_drain`` priorities. Returns the consumer,
+    the upstream pool (tests change its drain set) and the bank."""
+    pool = cast(Any, object.__new__(_ExperimentalActorPool))
+    pool.draining_generation = 0
+    pool.drain_priorities = lambda: dict(upstream_drain)
+    upstream = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    upstream._actor_pool = pool
+
+    bank = _ProducerBank()
+    consumer = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    consumer._input_dependencies = [upstream]
+    consumer._resource_bank = bank
+    consumer._upstream_drain_priorities = {}
+    consumer._upstream_draining_generations = ()
+    consumer._bundle_queue = PriorityBundleQueue(priority_fn=consumer._drain_priority)
+    return consumer, pool, bank
+
+
+@pytest.mark.parametrize(
+    "producers, upstream_drain, expected",
+    [
+        pytest.param(["a"], {}, NOT_DRAINING, id="nothing_draining"),
+        pytest.param(
+            ["a"], {"b": _NO_DEADLINE}, NOT_DRAINING, id="producer_not_draining"
+        ),
+        pytest.param(
+            ["a", "b"], {"b": _NO_DEADLINE}, _NO_DEADLINE, id="mixed_takes_draining"
+        ),
+        pytest.param(
+            ["a", "b"],
+            {"a": _NO_DEADLINE, "b": _deadline(9.0)},
+            _deadline(9.0),
+            id="deadline_beats_no_deadline",
+        ),
+        pytest.param(
+            ["a", "b"],
+            {"a": _deadline(9.0), "b": _deadline(5.0)},
+            _deadline(5.0),
+            id="earliest_deadline",
+        ),
+        pytest.param([None], {"a": _NO_DEADLINE}, NOT_DRAINING, id="no_producer"),
+    ],
+)
+def test_drain_priority_is_most_urgent_producer(producers, upstream_drain, expected):
+    consumer, _, bank = _consumer_of(upstream_drain)
+    consumer._sync_draining_priorities()
+    assert consumer._drain_priority(_bundle_from(bank, *producers)) == expected
+
+
+def test_queued_inputs_rerank_when_upstream_drain_changes():
+    """Bundles holding a draining upstream actor's outputs jump the older
+    backlog once it starts draining, and fall back to FIFO once it stops."""
+    upstream_drain: Dict[str, DrainPriority] = {}
+    consumer, pool, bank = _consumer_of(upstream_drain)
+    consumer._sync_draining_priorities()
+    backlog = [_bundle_from(bank, "a"), _bundle_from(bank, "a")]
+    from_b = _bundle_from(bank, "b")
+    for bundle in [*backlog, from_b]:
+        consumer._bundle_queue.add(bundle)
+    assert consumer._bundle_queue.peek_next() is backlog[0]
+
+    upstream_drain["b"] = _NO_DEADLINE
+    pool.draining_generation += 1
+    consumer._sync_draining_priorities()
+    assert consumer._bundle_queue.peek_next() is from_b
+
+    upstream_drain.clear()
+    pool.draining_generation += 1
+    consumer._sync_draining_priorities()
+    assert consumer._bundle_queue.peek_next() is backlog[0]
 
 
 def test_slot_usage_counts_output_backpressured_actors_whole():
